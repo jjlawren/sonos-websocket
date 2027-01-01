@@ -1,9 +1,12 @@
 """Handler for Sonos websockets."""
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 import logging
 import sys
 from typing import Any, cast
+from uuid import uuid4
 
 import aiohttp
 from aiohttp import WSMsgType
@@ -37,6 +40,7 @@ class SonosWebsocket:
         timeout: int = 6,
     ) -> None:
         """Initialize the websocket instance."""
+        self._ip_addr = ip_addr
         self.uri = f"wss://{ip_addr}:1443/websocket/api"
         self._own_session = not session
         self.session = session or aiohttp.ClientSession()
@@ -130,6 +134,10 @@ class SonosWebsocket:
             "command": "loadAudioClip",
             "playerId": await self.get_player_id(),
         }
+        return await self.send_command(command, self._clip_options(uri, volume))
+
+    @staticmethod
+    def _clip_options(uri: str, volume: int | None) -> dict[str, Any]:
         options: dict[str, Any] = {
             "name": "Sonos Websocket",
             "appId": "com.jjlawren.sonos_websocket",
@@ -137,7 +145,31 @@ class SonosWebsocket:
         }
         if volume:
             options["volume"] = volume
-        return await self.send_command(command, options)
+        return options
+
+    @asynccontextmanager
+    async def track_clip(
+        self, uri: str, volume: int | None = None
+    ) -> AsyncIterator["AudioClip"]:
+        """Play once and track the clip on a dedicated, short-lived subscription.
+
+        Exiting the context closes the subscription without stopping playback.
+        """
+        player_id = await self.get_player_id()
+        listener = SonosWebsocket(
+            self._ip_addr,
+            player_id=player_id,
+            session=self.session,
+            timeout=self._timeout,
+        )
+        await listener.connect()
+        assert listener.ws is not None
+        try:
+            clip = AudioClip(listener.ws, player_id, self._timeout)
+            await clip.start(self._clip_options(uri, volume))
+            yield clip
+        finally:
+            await listener.close()
 
     async def cancel_clip(self, clip_id: str) -> list[dict[str, Any]]:
         """Cancel an active audio clip by its ID."""
@@ -186,3 +218,86 @@ class SonosWebsocket:
             self._player_id = cast(str, player["id"])
             return self._player_id
         raise SonosWebsocketError("No matching player found in group data")
+
+
+class AudioClip:
+    """A single announcement on its own player event stream."""
+
+    def __init__(
+        self, ws: aiohttp.ClientWebSocketResponse, player_id: str, timeout: int
+    ) -> None:
+        """Initialize the subscription used by SonosWebsocket.track_clip."""
+        self._ws = ws
+        self._player_id = player_id
+        self._timeout = timeout
+        self._finished: dict[str, str] = {}
+        self.clip_id: str
+
+    async def _receive(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        try:
+            msg = await self._ws.receive()
+            if msg.type != WSMsgType.TEXT:
+                raise SonosWSConnectionError("Clip status connection closed")
+            header, data = msg.json()
+        except (ValueError, TypeError, aiohttp.ClientError, ConnectionError) as err:
+            raise SonosWSConnectionError("Cannot read clip status") from err
+        if not isinstance(header, dict) or not isinstance(data, dict):
+            raise SonosWebsocketError("Invalid clip status message")
+        if (
+            header.get("type") == "audioClipStatus"
+            and header.get("playerId") == self._player_id
+        ):
+            clips = data.get("audioClips", [])
+            if not isinstance(clips, list):
+                raise SonosWebsocketError("Invalid audioClips payload")
+            for clip in clips:
+                if not isinstance(clip, dict):
+                    continue
+                clip_id = clip.get(CLIP_ID_KEY)
+                status = clip.get("status")
+                if isinstance(clip_id, str) and status in (
+                    "DONE",
+                    "DISMISSED",
+                    "INTERRUPTED",
+                    "ERROR",
+                ):
+                    self._finished[clip_id] = status
+        return header, data
+
+    async def _request(self, command: str, options: dict[str, Any]) -> dict[str, Any]:
+        cmd_id = uuid4().hex
+        header = {
+            "namespace": "audioClip:1",
+            "command": command,
+            "playerId": self._player_id,
+            "cmdId": cmd_id,
+        }
+        # A lost reply does not mean the player failed to start the clip.
+        try:
+            async with asyncio_timeout(self._timeout):
+                await self._ws.send_json([header, options])
+                while True:
+                    reply, data = await self._receive()
+                    if reply.get("cmdId") == cmd_id:
+                        if not reply.get("success"):
+                            raise SonosWebsocketError(f"{command} rejected")
+                        return data
+        except (TimeoutError, aiohttp.ClientError, ConnectionError) as err:
+            raise SonosWSConnectionError(f"{command} unconfirmed") from err
+
+    async def start(self, options: dict[str, Any]) -> None:
+        """Subscribe before submitting playback, retaining events racing the reply."""
+        await self._request("subscribe", {})
+        self._finished.clear()
+        data = await self._request("loadAudioClip", options)
+        clip_id = data.get(CLIP_ID_KEY)
+        if not isinstance(clip_id, str) or not clip_id:
+            raise SonosWebsocketError("Missing clip ID")
+        self.clip_id = clip_id
+
+    async def wait_for_end(self, timeout: float) -> str:
+        """Return the matching terminal status or raise TimeoutError if unknown."""
+        async with asyncio_timeout(timeout):
+            while self.clip_id not in self._finished:
+                await self._receive()
+        return self._finished[self.clip_id]
